@@ -1,8 +1,8 @@
 # Real-Time Air Quality Monitoring of Jaipur using Kappa Architecture
 
 **Course:** Data Engineering — Lambda vs. Kappa Architecture
-**Phase 1:** Architecture blueprint and technology decisions (due 30/10/2026)
-**Architecture option:** **Option B — Kappa (single replayable log)**
+**Phase 1:** Architecture blueprint and technology decisions
+**Architecture option:** **Option B — Kappa 
 
 ## Team
 
