@@ -1,0 +1,387 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Jaipur AQI — Lambda Architecture Unified Dashboard</title>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+  <style>
+    :root {
+      --bg: #0b1220;
+      --panel: #111b2e;
+      --panel-2: #17233a;
+      --border: #243554;
+      --text: #e6edf7;
+      --muted: #8ea3c7;
+      --accent: #38bdf8;
+      --green: #22c55e;
+      --amber: #f59e0b;
+      --red: #ef4444;
+      --purple: #a78bfa;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      padding: 20px;
+    }
+    .container { max-width: 1400px; margin: 0 auto; }
+    header {
+      display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center;
+      gap: 16px; padding: 18px 22px; background: var(--panel);
+      border: 1px solid var(--border); border-radius: 14px; margin-bottom: 18px;
+    }
+    h1 { margin: 0; font-size: 1.35rem; font-weight: 700; letter-spacing: -0.01em; }
+    .subtitle { color: var(--muted); font-size: 0.86rem; margin-top: 4px; }
+    .badge {
+      display: inline-flex; align-items: center; gap: 6px; padding: 6px 12px;
+      border-radius: 999px; font-size: 0.78rem; font-weight: 600;
+      background: rgba(56, 189, 248, 0.12); color: var(--accent); border: 1px solid rgba(56,189,248,0.3);
+    }
+    .dot { width: 8px; height: 8px; border-radius: 50%; background: var(--green); animation: pulse 1.8s infinite; }
+    @keyframes pulse { 0%,100% { opacity: 1; } 50% { opacity: 0.35; } }
+
+    .grid-kpi {
+      display: grid; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+      gap: 14px; margin-bottom: 18px;
+    }
+    .card {
+      background: var(--panel); border: 1px solid var(--border);
+      border-radius: 14px; padding: 16px 18px;
+    }
+    .kpi-label { font-size: 0.78rem; color: var(--muted); text-transform: uppercase; letter-spacing: 0.05em; }
+    .kpi-val { font-size: 1.9rem; font-weight: 700; margin: 6px 0 4px; }
+    .kpi-sub { font-size: 0.8rem; color: var(--muted); }
+
+    .controls {
+      display: flex; flex-wrap: wrap; gap: 12px; align-items: center; justify-content: space-between;
+      background: var(--panel-2); border: 1px solid var(--border);
+      border-radius: 12px; padding: 12px 16px; margin-bottom: 18px;
+    }
+    .ctrl-group { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
+    .action-toast {
+      display: none; margin-bottom: 14px; padding: 10px 14px; border-radius: 10px;
+      background: rgba(56, 189, 248, 0.12); border: 1px solid rgba(56, 189, 248, 0.35);
+      color: #bae6fd; font-size: 0.84rem;
+    }
+    button:disabled { opacity: 0.6; cursor: wait; }
+    button {
+      background: #1e3a5f; color: #fff; border: 1px solid #356196;
+      padding: 8px 14px; border-radius: 8px; font-weight: 600; font-size: 0.82rem; cursor: pointer;
+    }
+    button:hover { background: #264c7d; }
+    button.primary { background: #0284c7; border-color: #38bdf8; }
+    button.warn { background: #7c2d12; border-color: #f97316; }
+    select, input {
+      background: var(--bg); color: var(--text); border: 1px solid var(--border);
+      border-radius: 8px; padding: 6px 10px; font-size: 0.82rem;
+    }
+
+    .grid-charts {
+      display: grid; grid-template-columns: 1.45fr 1fr; gap: 16px; margin-bottom: 18px;
+    }
+    @media (max-width: 980px) { .grid-charts { grid-template-columns: 1fr; } }
+    .chart-title { font-size: 0.96rem; font-weight: 600; margin: 0 0 4px; }
+    .chart-desc { font-size: 0.78rem; color: var(--muted); margin: 0 0 12px; }
+    .chart-wrap { position: relative; height: 290px; }
+
+    table { width: 100%; border-collapse: collapse; font-size: 0.84rem; }
+    th, td { padding: 10px 12px; text-align: left; border-bottom: 1px solid var(--border); }
+    th { color: var(--muted); font-weight: 600; font-size: 0.76rem; text-transform: uppercase; }
+    .pill {
+      display: inline-block; padding: 3px 9px; border-radius: 999px; font-size: 0.74rem; font-weight: 600;
+    }
+    .src-batch { background: rgba(167,139,250,0.15); color: var(--purple); border: 1px solid rgba(167,139,250,0.35); }
+    .src-speed { background: rgba(34,197,94,0.15); color: var(--green); border: 1px solid rgba(34,197,94,0.35); }
+    .cat-Good { background: rgba(34,197,94,0.18); color: #4ade80; }
+    .cat-Satisfactory { background: rgba(132,204,22,0.18); color: #a3e635; }
+    .cat-Moderate { background: rgba(245,158,11,0.18); color: #fbbf24; }
+    .cat-Poor, .cat-VeryPoor, .cat-Severe { background: rgba(239,68,68,0.2); color: #f87171; }
+  </style>
+</head>
+<body>
+<div class="container">
+  <header>
+    <div>
+      <h1>Jaipur Air Quality — Lambda Architecture Unified Serving Dashboard</h1>
+      <div class="subtitle">
+        Single Merged View (<code>unified_vs_historical</code>): Authoritative Batch (S3 Raw Lake) + Real-Time Speed (Kafka/Stream) with Zero Double-Counting
+      </div>
+    </div>
+    <div class="badge"><span class="dot"></span> <span id="cutoffBadge">Connecting...</span></div>
+  </header>
+
+  <div class="controls">
+    <div class="ctrl-group">
+      <label style="font-size:0.82rem;color:var(--muted);" title="Live stream ingestion speed (Option A Lambda requires >= 50 eps)">Event Rate (eps):</label>
+      <select id="rateSelect" onchange="updateCfg()">
+        <option value="55">55 eps (Default)</option>
+        <option value="80">80 eps</option>
+        <option value="120">120 eps</option>
+      </select>
+      <button id="btnLate" onclick="injectLateBurst()" class="warn" title="Sends 40 events aged 18–42 min (past the 15-min Speed watermark)">Inject 40 Late Events (&gt;15m WM)</button>
+      <button id="btnBatch" onclick="triggerBatch()" class="primary" title="Runs idempotent Batch recompute over raw S3 data and updates cutoff">Run Batch Reconciliation Now</button>
+    </div>
+    <div style="font-size:0.8rem;color:var(--muted);" id="pipelineTelemetry">Loading telemetry...</div>
+  </div>
+  <div id="actionToast" class="action-toast"></div>
+
+  <div class="grid-kpi">
+    <div class="card">
+      <div class="kpi-label">City Unified AQI (1 Final View)</div>
+      <div class="kpi-val" id="kpiAqi">--</div>
+      <div class="kpi-sub" id="kpiAqiDelta">vs Historical Jaipur Baseline</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Unified PM2.5 / PM10</div>
+      <div class="kpi-val" id="kpiPm">--</div>
+      <div class="kpi-sub">µg/m³ across 8 Jaipur stations</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">1-Year Historical Avg AQI</div>
+      <div class="kpi-val" id="kpiHist">--</div>
+      <div class="kpi-sub" id="kpiHistHours">Open-Meteo Jaipur Archive</div>
+    </div>
+    <div class="card">
+      <div class="kpi-label">Serving Integrity</div>
+      <div class="kpi-val" id="kpiDup" style="color:var(--green);">0 Dups</div>
+      <div class="kpi-sub" id="kpiLate">Late audited: 0</div>
+    </div>
+  </div>
+
+  <div class="grid-charts">
+    <div class="card">
+      <div class="chart-title">Unified Station AQI vs. Jaipur Historical Baseline (Single Merged Curve)</div>
+      <div class="chart-desc">Batch covers windows &lt; cutoff; Speed fills only &ge; cutoff — shown as ONE continuous final curve against the historical average.</div>
+      <div class="chart-wrap"><canvas id="tsChart"></canvas></div>
+    </div>
+    <div class="card">
+      <div class="chart-title">1-Year Jaipur Historical Seasonal Profile (9,360 Hours)</div>
+      <div class="chart-desc">Real monthly Open-Meteo Jaipur PM2.5, PM10 &amp; AQI (Winter PM2.5 surge vs. Summer Thar dust PM10 spikes).</div>
+      <div class="chart-wrap"><canvas id="histChart"></canvas></div>
+    </div>
+  </div>
+
+  <div class="card">
+    <div class="chart-title">Jaipur Station Leaderboard — Single Unified Final Result</div>
+    <div class="chart-desc">One consolidated row per station from <code>unified_vs_historical</code> compared against the matching month-hour historical baseline.</div>
+    <div style="overflow-x:auto;">
+      <table>
+        <thead>
+          <tr>
+            <th>Station</th>
+            <th>Zone</th>
+            <th>Window (UTC)</th>
+            <th>Unified AQI</th>
+            <th>Hist Baseline</th>
+            <th>Delta vs Hist</th>
+            <th>PM2.5</th>
+            <th>PM10</th>
+            <th>NO2</th>
+            <th>Category</th>
+            <th>Backing Layer</th>
+          </tr>
+        </thead>
+        <tbody id="stationRows"></tbody>
+      </table>
+    </div>
+  </div>
+</div>
+
+<script>
+  let tsChart = null;
+  let histChart = null;
+
+  function catClass(cat) {
+    return 'cat-' + (cat || 'Moderate').replace(/\s+/g, '');
+  }
+
+  async function refresh() {
+    const res = await fetch('/api/dashboard');
+    const data = await res.json();
+    const s = data.summary;
+    const m = data.metrics;
+
+    document.getElementById('cutoffBadge').textContent =
+      `Batch cutoff: ${s.batch_cutoff_ts.slice(11, 19)} UTC (Batch < cutoff | Speed >= cutoff)`;
+
+    document.getElementById('kpiAqi').textContent = s.city_unified_aqi;
+    const sign = s.delta_vs_hist_pct >= 0 ? '+' : '';
+    document.getElementById('kpiAqiDelta').textContent =
+      `${sign}${s.delta_vs_hist_pct}% vs same month/hour baseline (${s.hist_baseline_aqi})`;
+
+    document.getElementById('kpiPm').textContent = `${s.city_pm25} / ${s.city_pm10}`;
+    document.getElementById('kpiHist').textContent = s.hist_baseline_aqi;
+    document.getElementById('kpiHistHours').textContent = `${s.historical_hours_loaded.toLocaleString()} real Jaipur hours loaded`;
+    document.getElementById('kpiDup').textContent = `${s.unified_duplicate_keys} Overlap`;
+    document.getElementById('kpiLate').textContent = `Late >15m audited: ${s.late_events_audited} | Batch runs: ${m.batch_runs_completed}`;
+
+    document.getElementById('pipelineTelemetry').textContent =
+      `Produced: ${m.events_produced.toLocaleString()} | S3 Raw Written: ${m.s3_events_written.toLocaleString()} (${m.s3_files_written} files) | Speed Deduped: ${m.duplicates_dropped_speed}`;
+
+    if (data.config && data.config.event_rate) {
+      document.getElementById('rateSelect').value = String(data.config.event_rate);
+    }
+
+    // Single Unified Time Series Chart
+    const labels = data.timeseries.map(r => r.window_start.slice(11, 16) + (r.serving_source === 'batch' ? ' [B]' : ' [S]'));
+    const unifiedSeries = data.timeseries.map(r => r.unified_aqi);
+    const histSeries = data.timeseries.map(r => r.hist_baseline_aqi);
+
+    if (!tsChart) {
+      tsChart = new Chart(document.getElementById('tsChart'), {
+        type: 'line',
+        data: {
+          labels,
+          datasets: [
+            {
+              label: 'Unified Final AQI (Batch + Speed)',
+              data: unifiedSeries,
+              borderColor: '#38bdf8',
+              backgroundColor: 'rgba(56,189,248,0.14)',
+              borderWidth: 2.5,
+              fill: true,
+              tension: 0.3,
+            },
+            {
+              label: 'Historical Jaipur Baseline (Same Month/Hour)',
+              data: histSeries,
+              borderColor: '#f59e0b',
+              borderDash: [6, 5],
+              borderWidth: 2,
+              fill: false,
+              tension: 0.2,
+            }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: '#cbd5e1' } } },
+          scales: {
+            x: { ticks: { color: '#8ea3c7' }, grid: { color: 'rgba(255,255,255,0.05)' } },
+            y: { ticks: { color: '#8ea3c7' }, grid: { color: 'rgba(255,255,255,0.06)' } }
+          }
+        }
+      });
+    } else {
+      tsChart.data.labels = labels;
+      tsChart.data.datasets[0].data = unifiedSeries;
+      tsChart.data.datasets[1].data = histSeries;
+      tsChart.update('none');
+    }
+
+    // Historical 12-month Chart (draw once / update)
+    const mLabels = data.historical_monthly.map(r => r.month_label);
+    const mPm25 = data.historical_monthly.map(r => r.avg_pm25);
+    const mPm10 = data.historical_monthly.map(r => r.avg_pm10);
+    const mAqi = data.historical_monthly.map(r => r.avg_aqi);
+
+    if (!histChart && mLabels.length) {
+      histChart = new Chart(document.getElementById('histChart'), {
+        type: 'bar',
+        data: {
+          labels: mLabels,
+          datasets: [
+            { label: 'Hist Avg AQI', data: mAqi, backgroundColor: 'rgba(167,139,250,0.65)', borderRadius: 4 },
+            { label: 'Hist PM2.5', data: mPm25, backgroundColor: 'rgba(56,189,248,0.6)', borderRadius: 4 },
+            { label: 'Hist PM10', data: mPm10, backgroundColor: 'rgba(245,158,11,0.55)', borderRadius: 4 }
+          ]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: { legend: { labels: { color: '#cbd5e1' } } },
+          scales: {
+            x: { ticks: { color: '#8ea3c7' }, grid: { display: false } },
+            y: { ticks: { color: '#8ea3c7' }, grid: { color: 'rgba(255,255,255,0.06)' } }
+          }
+        }
+      });
+    }
+
+    // Station Leaderboard Table
+    const tbody = document.getElementById('stationRows');
+    tbody.innerHTML = data.stations.map(st => {
+      const d = st.aqi_delta_vs_hist ?? 0;
+      const dStr = `${d >= 0 ? '+' : ''}${d} (${st.aqi_pct_vs_hist ?? 0}%)`;
+      const srcCls = st.serving_source === 'batch' ? 'src-batch' : 'src-speed';
+      return `
+        <tr>
+          <td><strong>${st.station_name}</strong><div style="font-size:0.74rem;color:var(--muted)">${st.station_id}</div></td>
+          <td>${st.zone}</td>
+          <td>${st.window_start.slice(11, 16)}</td>
+          <td><strong>${st.indicative_aqi}</strong></td>
+          <td>${st.hist_avg_aqi ?? '--'}</td>
+          <td style="color:${d > 0 ? '#f87171' : '#4ade80'}">${dStr}</td>
+          <td>${st.avg_pm25 ?? '--'}</td>
+          <td>${st.avg_pm10 ?? '--'}</td>
+          <td>${st.avg_no2 ?? '--'}</td>
+          <td><span class="pill ${catClass(st.aqi_category)}">${st.aqi_category}</span></td>
+          <td><span class="pill ${srcCls}">${st.serving_source.toUpperCase()}</span></td>
+        </tr>`;
+    }).join('');
+  }
+
+  function showToast(msg) {
+    const el = document.getElementById('actionToast');
+    el.textContent = msg;
+    el.style.display = 'block';
+  }
+
+  async function updateCfg() {
+    const rate = document.getElementById('rateSelect').value;
+    await fetch('/api/control', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ action: 'update_config', event_rate: Number(rate) })
+    });
+    showToast(`Producer stream rate updated to ${rate} events/sec (split-writing to S3 Raw Lake + Stream Log).`);
+    refresh();
+  }
+
+  async function triggerBatch() {
+    const btn = document.getElementById('btnBatch');
+    btn.disabled = true;
+    btn.textContent = 'Running Batch...';
+    try {
+      const res = await fetch('/api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'trigger_batch' })
+      });
+      const data = await res.json();
+      const b = data.batch_result || {};
+      showToast(`Batch reconciliation complete in ${b.duration_ms} ms: read ${b.records_read} S3 events, wrote ${b.windows_written} authoritative windows (cutoff moved to ${b.cutoff_ts}).`);
+      await refresh();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Run Batch Reconciliation Now';
+    }
+  }
+
+  async function injectLateBurst() {
+    const btn = document.getElementById('btnLate');
+    btn.disabled = true;
+    btn.textContent = 'Injecting...';
+    try {
+      await fetch('/api/control', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action: 'inject_late_burst' })
+      });
+      showToast('Injected 40 late spike events (18–42 min old, beyond 15-min Speed watermark). Speed audited them in "Late >15m audited" without changing live windows; click "Run Batch Reconciliation Now" to merge them from S3!');
+      await refresh();
+    } finally {
+      btn.disabled = false;
+      btn.textContent = 'Inject 40 Late Events (>15m WM)';
+    }
+  }
+
+  refresh();
+  setInterval(refresh, 3000);
+</script>
+</body>
+</html>

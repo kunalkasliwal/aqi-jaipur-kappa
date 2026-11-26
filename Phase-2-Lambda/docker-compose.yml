@@ -1,0 +1,233 @@
+name: jaipur-aqi-lambda
+
+x-spark: &spark
+  build: ./spark
+  volumes:
+    - ./jobs:/opt/jobs:ro
+    - ./data/checkpoints:/opt/checkpoints
+
+services:
+  # ---------- MESSAGE TIER: Apache Kafka in KRaft mode (no ZooKeeper) ----------
+  kafka:
+    image: confluentinc/cp-kafka:7.6.1
+    hostname: kafka
+    ports:
+      - "127.0.0.1:9092:9092"
+    environment:
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:29093
+      KAFKA_LISTENERS: INTERNAL://0.0.0.0:29092,CONTROLLER://0.0.0.0:29093,EXTERNAL://0.0.0.0:9092
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:29092,EXTERNAL://${EC2_PUBLIC_IP:-localhost}:9092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+    volumes:
+      - kafka-data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "kafka-broker-api-versions --bootstrap-server localhost:29092 > /dev/null 2>&1"]
+      interval: 10s
+      timeout: 10s
+      retries: 12
+
+  kafka-init:
+    image: confluentinc/cp-kafka:7.6.1
+    depends_on:
+      kafka:
+        condition: service_healthy
+    restart: "no"
+    entrypoint: ["/bin/bash", "-c"]
+    command:
+      - >
+        kafka-topics --bootstrap-server kafka:29092 --create --if-not-exists
+        --topic aq_events --partitions 3 --replication-factor 1
+        --config retention.ms=86400000 --config retention.bytes=-1
+
+  # ---------- OPTIONAL LOCAL S3 (only enabled with --profile local-s3) ----------
+  minio:
+    image: minio/minio:RELEASE.2024-11-07T00-52-20Z
+    profiles: ["local-s3"]
+    ports:
+      - "127.0.0.1:9000:9000"
+      - "127.0.0.1:9001:9001"
+    environment:
+      MINIO_ROOT_USER: ${AWS_ACCESS_KEY_ID:-minioadmin}
+      MINIO_ROOT_PASSWORD: ${AWS_SECRET_ACCESS_KEY:-minioadmin123}
+    command: server /data --console-address ":9001"
+    volumes:
+      - minio-data:/data
+
+  # ---------- SERVING TIER: PostgreSQL 15.7 ----------
+  postgres:
+    image: postgres:15.7
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-data_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
+      POSTGRES_DB: ${POSTGRES_DB:-jaipur_aqi_lambda}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - pg-data:/var/lib/postgresql/data
+      - ./db/init:/docker-entrypoint-initdb.d:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER:-data_engineer} -d ${POSTGRES_DB:-jaipur_aqi_lambda}"]
+      interval: 5s
+      timeout: 5s
+      retries: 12
+
+  # ---------- HISTORICAL BASELINE SEEDER ----------
+  historical-seeder:
+    build: ./producer
+    depends_on:
+      postgres:
+        condition: service_healthy
+    restart: "no"
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-data_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
+      POSTGRES_DB: ${POSTGRES_DB:-jaipur_aqi_lambda}
+    volumes:
+      - ./data/historical:/app/historical:ro
+      - ./scripts:/app/scripts:ro
+    command: ["python", "/app/scripts/seed_historical.py"]
+
+  # ---------- PROCESSING TIER: Spark Standalone ----------
+  spark-master:
+    <<: *spark
+    hostname: spark-master
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.master.Master --host spark-master
+    ports:
+      - "127.0.0.1:8080:8080"
+
+  spark-worker:
+    <<: *spark
+    depends_on: [spark-master]
+    command: /opt/spark/bin/spark-class org.apache.spark.deploy.worker.Worker spark://spark-master:7077 --cores 2 --memory 3g
+    ports:
+      - "127.0.0.1:8081:8081"
+
+  # Lambda Speed Layer (continuously running Spark Structured Streaming)
+  stream-job:
+    <<: *spark
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+      postgres:
+        condition: service_healthy
+      spark-worker:
+        condition: service_started
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      TOPIC: aq_events
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-data_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
+      POSTGRES_DB: ${POSTGRES_DB:-jaipur_aqi_lambda}
+      WATERMARK_MINUTES: ${WATERMARK_MINUTES:-15}
+      WINDOW_MINUTES: ${WINDOW_MINUTES:-5}
+    command: >
+      /opt/spark/bin/spark-submit --master spark://spark-master:7077
+      --conf spark.jars.ivy=/tmp/.ivy
+      --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
+      /opt/jobs/stream_job.py
+
+  # Lambda Batch Layer (scheduled idempotent S3 Parquet -> PostgreSQL batch_station_5m)
+  batch-scheduler:
+    <<: *spark
+    depends_on:
+      postgres:
+        condition: service_healthy
+      spark-worker:
+        condition: service_started
+    restart: unless-stopped
+    environment:
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+      S3_BUCKET: ${S3_BUCKET:-aqi-jaipur-raw}
+      S3_PREFIX: ${S3_PREFIX:-raw}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_USER: ${POSTGRES_USER:-data_engineer}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
+      POSTGRES_DB: ${POSTGRES_DB:-jaipur_aqi_lambda}
+      BATCH_LOOKBACK_HOURS: ${BATCH_LOOKBACK_HOURS:-3}
+      WINDOW_MINUTES: ${WINDOW_MINUTES:-5}
+    command:
+      - /bin/bash
+      - -c
+      - >
+        while true; do
+        sleep $${BATCH_INTERVAL_SECONDS:-3600};
+        /opt/spark/bin/spark-submit --master spark://spark-master:7077
+        --conf spark.jars.ivy=/tmp/.ivy
+        --packages org.apache.hadoop:hadoop-aws:3.3.4
+        /opt/jobs/batch_job.py || true;
+        done
+
+  # ---------- SPLIT-WRITE PRODUCER / INGESTOR ----------
+  producer:
+    build: ./producer
+    depends_on:
+      kafka-init:
+        condition: service_completed_successfully
+    restart: unless-stopped
+    environment:
+      KAFKA_BOOTSTRAP: kafka:29092
+      TOPIC: aq_events
+      EVENT_RATE: ${EVENT_RATE:-55}
+      DUPLICATE_RATE: ${DUPLICATE_RATE:-0.05}
+      LATE_EVENT_RATE: ${LATE_EVENT_RATE:-0.05}
+      LATE_MIN_MINUTES: ${LATE_MIN_MINUTES:-16}
+      LATE_MAX_MINUTES: ${LATE_MAX_MINUTES:-45}
+      ENABLE_OPEN_METEO: ${ENABLE_OPEN_METEO:-true}
+      ENABLE_OPENAQ: ${ENABLE_OPENAQ:-true}
+      OPENAQ_API_KEY: ${OPENAQ_API_KEY:-}
+      WRITE_TO_S3: ${WRITE_TO_S3:-true}
+      S3_BUCKET: ${S3_BUCKET:-aqi-jaipur-raw}
+      S3_PREFIX: ${S3_PREFIX:-raw}
+      S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
+      AWS_REGION: ${AWS_REGION:-us-east-1}
+      AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
+      AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
+      AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+
+  # ---------- VISUALIZATION TIER: Apache Superset 4.0.2 ----------
+  superset:
+    build: ./superset
+    depends_on:
+      postgres:
+        condition: service_healthy
+    ports:
+      - "8088:8088"
+    environment:
+      SUPERSET_SECRET_KEY: ${SUPERSET_SECRET_KEY:?set SUPERSET_SECRET_KEY in .env}
+      SUPERSET_ADMIN_PASSWORD: ${SUPERSET_ADMIN_PASSWORD:?set SUPERSET_ADMIN_PASSWORD in .env}
+    volumes:
+      - superset-home:/app/superset_home
+      - ./superset/dashboards:/app/dashboards:ro
+    command:
+      - /bin/bash
+      - -c
+      - >
+        superset db upgrade &&
+        (superset fab create-admin --username admin --firstname Admin --lastname User
+        --email admin@example.com --password "$$SUPERSET_ADMIN_PASSWORD" || true) &&
+        superset init &&
+        /usr/bin/run-server.sh
+
+volumes:
+  kafka-data:
+  pg-data:
+  minio-data:
+  superset-home:

@@ -1,0 +1,57 @@
+{
+  "dashboard_title": "Jaipur AQI — Lambda Architecture Unified Dashboard",
+  "description": "Single unified serving dashboard combining authoritative Batch views (S3 + Spark Batch) and real-time Speed views (Kafka + Spark Streaming) via PostgreSQL unified_* views, benchmarked against 1-year Jaipur historical Open-Meteo baselines.",
+  "refresh_frequency": 10,
+  "serving_database": "postgresql://data_engineer@postgres:5432/jaipur_aqi_lambda",
+  "datasets": [
+    {
+      "name": "unified_city_summary",
+      "sql": "SELECT * FROM unified_city_summary;"
+    },
+    {
+      "name": "unified_vs_historical",
+      "sql": "SELECT * FROM unified_vs_historical ORDER BY window_start DESC;"
+    },
+    {
+      "name": "unified_station_latest",
+      "sql": "SELECT DISTINCT ON (station_id) * FROM unified_vs_historical ORDER BY station_id, window_start DESC;"
+    },
+    {
+      "name": "unified_alerts",
+      "sql": "SELECT * FROM unified_alerts LIMIT 50;"
+    }
+  ],
+  "charts": [
+    {
+      "id": "kpi_city_aqi",
+      "title": "City Unified Indicative AQI (Merged Batch + Speed)",
+      "viz_type": "big_number_total",
+      "dataset": "unified_city_summary",
+      "metric": "city_avg_aqi"
+    },
+    {
+      "id": "ts_unified_vs_historical",
+      "title": "Unified Station AQI vs Jaipur Historical Baseline",
+      "viz_type": "echarts_timeseries_line",
+      "dataset": "unified_vs_historical",
+      "x_axis": "window_start",
+      "metrics": ["AVG(indicative_aqi)", "AVG(hist_avg_aqi)"],
+      "groupby": ["station_name"]
+    },
+    {
+      "id": "bar_station_aqi",
+      "title": "Latest Unified AQI by Jaipur Station",
+      "viz_type": "echarts_timeseries_bar",
+      "dataset": "unified_station_latest",
+      "x_axis": "station_name",
+      "metrics": ["indicative_aqi", "avg_pm25", "avg_pm10"]
+    },
+    {
+      "id": "table_unified_alerts",
+      "title": "Active Air Quality Alerts (Poor / Very Poor / Severe)",
+      "viz_type": "table",
+      "dataset": "unified_alerts",
+      "columns": ["station_name", "zone", "window_start", "indicative_aqi", "aqi_category", "dominant_pollutant", "serving_source"]
+    }
+  ]
+}
