@@ -14,8 +14,17 @@ Implements the exact Option A Lambda pipeline locally without needing AWS or Doc
 """
 
 from __future__ import annotations
+import sys
+from pathlib import Path
 
-import csv
+sys.path.insert(
+    0, str(Path(__file__).resolve().parents[1])
+)
+from scripts.compact_partitions import run_compaction
+from disk_event_store import DiskEventStore
+import pyarrow as pa
+import pyarrow.parquet as pq
+import pyarrow.dataset as ds
 import glob
 import json
 import os
@@ -46,9 +55,11 @@ from common_aqi import (  # noqa: E402
 )
 
 DATA_DIR = os.path.join(BASE_DIR, "data")
-S3_RAW_DIR = os.path.join(DATA_DIR, "s3_raw")
+S3_RAW_DIR = os.path.join(DATA_DIR, "s3_raw_parquet")
 KAFKA_LOG_DIR = os.path.join(DATA_DIR, "kafka_log")
-HIST_CSV_PATH = os.path.join(DATA_DIR, "historical", "jaipur_historical_aqi.csv")
+HIST_PARQUET_PATH = os.path.join(
+    DATA_DIR, "historical_partitioned"
+)
 DB_PATH = os.path.join(DATA_DIR, "local_lambda.db")
 
 os.makedirs(S3_RAW_DIR, exist_ok=True)
@@ -262,14 +273,21 @@ def init_db_and_seed_historical() -> None:
 
         # Seed historical data if empty
         existing = cur.execute("SELECT COUNT(*) FROM historical_jaipur_hourly").fetchone()[0]
-        if existing == 0 and os.path.exists(HIST_CSV_PATH):
+        if existing == 0 and os.path.exists(HIST_PARQUET_PATH):
             hourly_rows = []
             by_mh = defaultdict(list)
             by_month = defaultdict(list)
             month_names = ["", "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"]
 
-            with open(HIST_CSV_PATH, "r", encoding="utf-8") as f:
-                for row in csv.DictReader(f):
+            dataset = ds.dataset(
+                HIST_PARQUET_PATH,
+                format="parquet",
+                partitioning="hive"
+            )
+
+            for batch in dataset.to_batches(batch_size=10000):
+                for row in batch.to_pylist():
+                    row["timestamp_utc"] = row["timestamp_utc"].isoformat().replace("+00:00", "Z")
                     def _f(k: str) -> Optional[float]:
                         v = row.get(k)
                         return float(v) if v not in (None, "") else None
@@ -339,23 +357,87 @@ def fetch_live_open_meteo() -> Optional[Dict[str, Any]]:
         return None
 
 
-def write_s3_partition(events: List[Dict[str, Any]]) -> None:
-    """Write micro-batch of events into S3-style partitioned directory dt=YYYY-MM-DD/hr=HH/."""
+
+RAW_STORAGE_LOCK = threading.Lock()
+
+
+def write_s3_partition(
+    events: List[Dict[str, Any]]
+) -> None:
+
+    with RAW_STORAGE_LOCK:
+        _write_s3_partition(events)
+
+
+def _write_s3_partition(
+    events: List[Dict[str, Any]]
+) -> None:
+    """Write events directly into partitioned Parquet storage."""
+
     if not events:
         return
-    parts: Dict[str, List[Dict[str, Any]]] = defaultdict(list)
+
+    schema = pa.schema([
+        ("event_id", pa.string()),
+        ("event_time", pa.string()),
+        ("ingest_time", pa.string()),
+        ("station_id", pa.string()),
+        ("station_name", pa.string()),
+        ("zone", pa.string()),
+        ("lat", pa.float64()),
+        ("lon", pa.float64()),
+        ("source_type", pa.string()),
+        ("pm25", pa.float64()),
+        ("pm10", pa.float64()),
+        ("no2", pa.float64()),
+        ("so2", pa.float64()),
+        ("o3", pa.float64()),
+        ("co", pa.float64()),
+        ("temperature_c", pa.float64()),
+        ("humidity_pct", pa.float64()),
+        ("schema_version", pa.int64())
+    ])
+
+    parts = defaultdict(list)
+
     for ev in events:
         dt_str = ev["event_time"][:10]
         hr_str = ev["event_time"][11:13]
-        parts[os.path.join(S3_RAW_DIR, f"dt={dt_str}", f"hr={hr_str}")].append(ev)
+
+        partition_path = os.path.join(
+            S3_RAW_DIR,
+            f"dt={dt_str}",
+            f"hr={hr_str}"
+        )
+
+        parts[partition_path].append(ev)
 
     files_written = 0
+
     for pdir, rows in parts.items():
+
         os.makedirs(pdir, exist_ok=True)
-        fpath = os.path.join(pdir, f"part-{uuid.uuid4().hex[:10]}.jsonl")
-        with open(fpath, "w", encoding="utf-8") as f:
-            for r in rows:
-                f.write(json.dumps(r) + "\n")
+
+        fpath = os.path.join(
+            pdir,
+            f"part-{uuid.uuid4().hex}.parquet"
+        )
+
+        temp_path = fpath + ".tmp"
+
+        table = pa.Table.from_pylist(
+            rows, schema=schema
+        )
+
+        pq.write_table(
+            table,
+            temp_path,
+            compression="snappy"
+        )
+
+        # Atomic publication of completed files
+        os.replace(temp_path, fpath)
+
         files_written += 1
 
     with STATE_LOCK:
@@ -370,7 +452,7 @@ def bootstrap_recent_history_for_demo() -> None:
     up to (now - 15 min) so the Unified View immediately showcases BOTH historical
     batch-reconciled windows AND live speed windows seamlessly merged into 1 chart.
     """
-    existing_files = glob.glob(os.path.join(S3_RAW_DIR, "dt=*", "hr=*", "*.jsonl"))
+    existing_files = glob.glob(os.path.join(S3_RAW_DIR, "dt=*", "hr=*", "*.parquet"))
     if existing_files:
         run_batch_reconciliation(lookback_hours=4)
         return
@@ -694,7 +776,26 @@ def speed_loop() -> None:
         STOP_EVENT.wait(2.0)
 
 
-def run_batch_reconciliation(lookback_hours: int = 4, cutoff_offset_minutes: int = 5) -> Dict[str, Any]:
+BATCH_RUN_LOCK = threading.Lock()
+
+
+def run_batch_reconciliation(
+    lookback_hours: int = 4,
+    cutoff_offset_minutes: int = 5
+) -> Dict[str, Any]:
+
+    with BATCH_RUN_LOCK:
+        with RAW_STORAGE_LOCK:
+            return _run_batch_reconciliation(
+                lookback_hours,
+                cutoff_offset_minutes
+            )
+
+
+def _run_batch_reconciliation(
+    lookback_hours: int = 4,
+    cutoff_offset_minutes: int = 5
+) -> Dict[str, Any]:
     """
     Idempotent Batch Layer execution over partitioned data/s3_raw/dt=.../hr=.../*.jsonl.
     Deduplicates globally on event_id, recomputes exact 5-min windows, upserts into
@@ -707,48 +808,168 @@ def run_batch_reconciliation(lookback_hours: int = 4, cutoff_offset_minutes: int
     now_utc = datetime.now(timezone.utc)
     cutoff_dt = floor_window(now_utc, win_min) - timedelta(minutes=cutoff_offset_minutes)
     cutoff_iso = cutoff_dt.strftime("%Y-%m-%dT%H:%M:%SZ")
-    start_dt = cutoff_dt - timedelta(hours=lookback_hours)
+        # Read last successful batch checkpoint
+    checkpoint_conn = get_db()
 
-    seen_events: Dict[str, Dict[str, Any]] = {}
-    for fpath in glob.glob(os.path.join(S3_RAW_DIR, "dt=*", "hr=*", "*.jsonl")):
-        with open(fpath, "r", encoding="utf-8") as f:
-            for line in f:
-                line = line.strip()
-                if not line:
-                    continue
-                ev = json.loads(line)
-                ev_dt = datetime.fromisoformat(ev["event_time"].replace("Z", "+00:00"))
-                if start_dt <= ev_dt < cutoff_dt:
-                    seen_events[ev["event_id"]] = ev
+    try:
+        checkpoint_row = checkpoint_conn.execute("""
+            SELECT MAX(cutoff_ts) AS last_cutoff
+            FROM batch_runs
+            WHERE status = 'SUCCESS'
+        """).fetchone()
+
+    finally:
+        checkpoint_conn.close()
+
+    previous_cutoff = checkpoint_row["last_cutoff"]
+
+    # Reprocess recent windows to handle late events
+    overlap_minutes = 60
+
+    if previous_cutoff:
+
+        last_cutoff_dt = datetime.fromisoformat(
+            previous_cutoff.replace("Z", "+00:00")
+        )
+
+        # Prevent checkpoint regression
+        cutoff_dt = max(cutoff_dt, last_cutoff_dt)
+
+        start_dt = last_cutoff_dt - timedelta(
+            minutes=overlap_minutes
+        )
+
+        start_dt = floor_window(start_dt, win_min)
+
+        batch_mode = "INCREMENTAL"
+
+    else:
+
+        start_dt = cutoff_dt - timedelta(
+            hours=lookback_hours
+        )
+
+        batch_mode = "INITIAL"
+
+    cutoff_iso = cutoff_dt.strftime(
+        "%Y-%m-%dT%H:%M:%SZ"
+    )
+
+    print(
+        f"[Batch Mode] {batch_mode}",
+        flush=True
+    )
+
+    print(
+        f"[Checkpoint] Previous: {previous_cutoff}",
+        flush=True
+    )
+
+    print(
+        f"[Processing Range] {start_dt.isoformat()} "
+        f"-> {cutoff_dt.isoformat()}",
+        flush=True
+    )
+
+    
+    
+
+    # Partition pruning: select required hourly partitions
+    selected_files = []
+    partition_time = start_dt.replace(
+        minute=0, second=0, microsecond=0
+    )
+
+    while partition_time < cutoff_dt:
+        date_part = partition_time.strftime("%Y-%m-%d")
+        hour_part = partition_time.strftime("%H")
+
+        partition_path = os.path.join(
+            S3_RAW_DIR,
+            f"dt={date_part}",
+            f"hr={hour_part}",
+            "*.parquet"
+        )
+
+        selected_files.extend(glob.glob(partition_path))
+        partition_time += timedelta(hours=1)
+
+    print(f"[Partition Pruning] Selected {len(selected_files)} files", flush=True)
+
+    
+    seen_events = DiskEventStore()
+
+    try:
+        for fpath in selected_files:
+
+            parquet_file = pq.ParquetFile(fpath)
+
+            try:
+                for batch in parquet_file.iter_batches(
+                    batch_size=10000,
+                    columns=[
+                        "event_id", "event_time",
+                        "station_id", "station_name",
+                        "zone", "lat", "lon",
+                        "pm25", "pm10", "no2",
+                        "so2", "o3", "co",
+                        "temperature_c", "humidity_pct"
+                    ]
+                ):
+
+                    valid_events = []
+
+                    for ev in batch.to_pylist():
+
+                        ev_dt = datetime.fromisoformat(
+                            ev["event_time"].replace("Z", "+00:00")
+                        )
+
+                        if start_dt <= ev_dt < cutoff_dt:
+                            valid_events.append(ev)
+
+                    seen_events.add_many(valid_events)
+
+            finally:
+                parquet_file.close()
+
+            unique_event_count = len(seen_events)
+
+    except Exception:
+        seen_events.close()
+        raise
+
 
     buckets: Dict[Tuple[str, str], Dict[str, Any]] = {}
-    for ev in seen_events.values():
-        ev_dt = datetime.fromisoformat(ev["event_time"].replace("Z", "+00:00"))
-        w_start = floor_window(ev_dt, win_min)
-        w_end = w_start + timedelta(minutes=win_min)
-        w_start_iso = w_start.strftime("%Y-%m-%dT%H:%M:%SZ")
-        w_end_iso = w_end.strftime("%Y-%m-%dT%H:%M:%SZ")
-        key = (ev["station_id"], w_start_iso)
-        b = buckets.get(key)
-        if b is None:
-            b = {
-                "station_id": ev["station_id"],
-                "station_name": ev.get("station_name") or ev["station_id"],
-                "zone": ev.get("zone") or "Jaipur",
-                "lat": float(ev.get("lat") or 26.9124),
-                "lon": float(ev.get("lon") or 75.7873),
-                "window_start": w_start_iso,
-                "window_end": w_end_iso,
-                "sums": defaultdict(float),
-                "counts": defaultdict(int),
-                "event_count": 0,
-            }
-            buckets[key] = b
-        for f in ("pm25", "pm10", "no2", "so2", "o3", "co", "temperature_c", "humidity_pct"):
-            if ev.get(f) is not None:
-                b["sums"][f] += float(ev[f])
-                b["counts"][f] += 1
-        b["event_count"] += 1
+
+    with seen_events:
+        for ev in seen_events.values():
+            ev_dt = datetime.fromisoformat(ev["event_time"].replace("Z", "+00:00"))
+            w_start = floor_window(ev_dt, win_min)
+            w_end = w_start + timedelta(minutes=win_min)
+            w_start_iso = w_start.strftime("%Y-%m-%dT%H:%M:%SZ")
+            w_end_iso = w_end.strftime("%Y-%m-%dT%H:%M:%SZ")
+            key = (ev["station_id"], w_start_iso)
+            b = buckets.get(key)
+            if b is None:
+                b = {
+                    "station_id": ev["station_id"],
+                    "station_name": ev.get("station_name") or ev["station_id"],
+                    "zone": ev.get("zone") or "Jaipur",
+                    "lat": float(ev.get("lat") or 26.9124),
+                    "lon": float(ev.get("lon") or 75.7873),
+                    "window_start": w_start_iso,
+                    "window_end": w_end_iso,
+                    "sums": defaultdict(float),
+                    "counts": defaultdict(int),
+                    "event_count": 0,
+                }
+                buckets[key] = b
+            for f in ("pm25", "pm10", "no2", "so2", "o3", "co", "temperature_c", "humidity_pct"):
+                if ev.get(f) is not None:
+                    b["sums"][f] += float(ev[f])
+                    b["counts"][f] += 1
+            b["event_count"] += 1
 
     now_iso = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     rows = []
@@ -796,7 +1017,7 @@ def run_batch_reconciliation(lookback_hours: int = 4, cutoff_offset_minutes: int
             INSERT INTO batch_runs (started_at, completed_at, cutoff_ts, records_read, windows_written, status, notes)
             VALUES (?,?,?,?,?,?,?)
             """,
-            (now_iso, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), cutoff_iso, len(seen_events), len(rows), "SUCCESS", "Idempotent S3 Parquet/JSONL recompute"),
+            (now_iso, datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"), cutoff_iso, unique_event_count, len(rows), "SUCCESS", f"{batch_mode} Parquet reconciliation"),
         )
         conn.commit()
         conn.close()
@@ -805,10 +1026,10 @@ def run_batch_reconciliation(lookback_hours: int = 4, cutoff_offset_minutes: int
     with STATE_LOCK:
         METRICS["batch_runs_completed"] += 1
         METRICS["last_batch_status"] = "SUCCESS"
-        METRICS["last_batch_records"] = len(seen_events)
+        METRICS["last_batch_records"] = unique_event_count
         METRICS["last_batch_duration_ms"] = dur_ms
 
-    return {"cutoff_ts": cutoff_iso, "records_read": len(seen_events), "windows_written": len(rows), "duration_ms": dur_ms}
+    return {"cutoff_ts": cutoff_iso, "records_read": unique_event_count, "windows_written": len(rows), "duration_ms": dur_ms}
 
 
 def batch_scheduler_loop() -> None:
@@ -820,7 +1041,36 @@ def batch_scheduler_loop() -> None:
             break
         run_batch_reconciliation(lookback_hours=4, cutoff_offset_minutes=5)
 
+def compaction_scheduler_loop() -> None:
 
+    interval_seconds = 3600
+
+    while not STOP_EVENT.is_set():
+
+        if STOP_EVENT.wait(interval_seconds):
+            break
+
+        try:
+
+            with RAW_STORAGE_LOCK:
+                print(
+                    "[Auto Compaction] Started",
+                    flush=True
+                )
+
+                run_compaction()
+
+                print(
+                    "[Auto Compaction] Completed",
+                    flush=True
+                )
+
+        except Exception as exc:
+
+            print(
+                f"[Auto Compaction] Failed: {exc}",
+                flush=True
+            )
 @app.route("/")
 def index():
     return render_template("index.html")
@@ -986,6 +1236,7 @@ def start_background_pipeline() -> None:
         (producer_loop, "lambda-producer"),
         (speed_loop, "lambda-speed"),
         (batch_scheduler_loop, "lambda-batch"),
+        (compaction_scheduler_loop, "lambda-compaction"),
     ):
         t = threading.Thread(target=target, name=name, daemon=True)
         t.start()

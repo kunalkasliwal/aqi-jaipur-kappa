@@ -175,8 +175,13 @@ class S3BatchWriter:
             # Fallback / local spool so split-write never drops batch data
             local_dir = os.path.join(self.spool_dir, part_key)
             os.makedirs(local_dir, exist_ok=True)
-            with open(os.path.join(local_dir, filename), "wb") as f:
+            final_path = os.path.join(local_dir, filename)
+            temp_path = final_path + ".tmp"
+
+            with open(temp_path, "wb") as f:
                 f.write(data_bytes)
+
+            os.replace(temp_path, final_path)
             self.total_flushed += len(rows)
 
 

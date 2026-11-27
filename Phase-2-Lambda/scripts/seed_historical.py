@@ -1,11 +1,11 @@
 """
 Seeds PostgreSQL `historical_jaipur_hourly` and `historical_jaipur_baseline` from
-data/historical/jaipur_historical_aqi.csv using the shared Indian CPCB AQI logic.
+data/historical_partitioned/ using the shared Indian CPCB AQI logic.
 """
 
 from __future__ import annotations
 
-import csv
+import pyarrow.dataset as ds
 import os
 import sys
 from collections import defaultdict
@@ -27,13 +27,17 @@ def _f(val: str):
 
 
 def main() -> None:
-    csv_path = os.getenv(
-        "HISTORICAL_CSV",
-        "/app/historical/jaipur_historical_aqi.csv",
+    parquet_path = os.getenv(
+        "HISTORICAL_PARQUET",
+        "/app/historical_partitioned",
     )
-    if not os.path.exists(csv_path):
-        csv_path = os.path.join(
-            os.path.dirname(__file__), "..", "data", "historical", "jaipur_historical_aqi.csv"
+
+    if not os.path.exists(parquet_path):
+        parquet_path = os.path.join(
+            os.path.dirname(__file__),
+            "..",
+            "data",
+            "historical_partitioned"
         )
 
     conn = psycopg2.connect(
@@ -47,8 +51,14 @@ def main() -> None:
     hourly_rows = []
     grouped = defaultdict(list)
 
-    with open(csv_path, "r", encoding="utf-8") as f:
-        for row in csv.DictReader(f):
+    dataset = ds.dataset(
+        parquet_path,
+        format="parquet",
+        partitioning="hive"
+    )
+
+    for batch in dataset.to_batches(batch_size=10000):
+        for row in batch.to_pylist():
             pm25 = _f(row["pm25"])
             pm10 = _f(row["pm10"])
             no2 = _f(row["no2"])
@@ -58,7 +68,7 @@ def main() -> None:
             temp = _f(row["temperature_c"])
             hum = _f(row["humidity_pct"])
             aqi, _, cat = compute_indicative_aqi(pm25, pm10, no2, so2, o3, co)
-            ts = row["timestamp_utc"]
+            ts = row["timestamp_utc"].isoformat().replace("+00:00", "Z")
             dt = datetime.fromisoformat(ts.replace("Z", "+00:00"))
             hourly_rows.append((ts, pm25, pm10, no2, so2, o3, co, temp, hum, aqi, cat))
             grouped[(dt.month, dt.hour)].append((pm25, pm10, no2, so2, o3, co, aqi))

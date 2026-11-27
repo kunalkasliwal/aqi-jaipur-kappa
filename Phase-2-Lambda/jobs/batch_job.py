@@ -76,7 +76,10 @@ def main() -> None:
 
     s3_bucket = os.getenv("S3_BUCKET", "aqi-jaipur-raw")
     s3_prefix = os.getenv("S3_PREFIX", "raw").strip("/")
-    base_path = f"s3a://{s3_bucket}/{s3_prefix}"
+    base_path = os.getenv(
+        "RAW_PARQUET_PATH",
+        f"s3a://{s3_bucket}/{s3_prefix}"
+    )
 
     spark = build_spark()
     spark.sparkContext.setLogLevel("WARN")
@@ -95,15 +98,59 @@ def main() -> None:
             run_id = cur.fetchone()[0]
         conn.commit()
 
+    
     try:
-        raw_df = spark.read.parquet(f"{base_path}/dt=*/hr=*/*.parquet")
-        df = raw_df.withColumn("event_ts", F.to_timestamp("event_time")).filter(
-            F.col("event_id").isNotNull() & F.col("event_ts").isNotNull()
+        # Read partitioned Parquet dataset
+        raw_df = (
+            spark.read
+            .option("basePath", base_path)
+            .parquet(base_path)
         )
+
         if not args.full_recompute:
-            start_dt = cutoff_dt - timedelta(hours=args.lookback_hours)
-            df = df.filter(F.col("event_ts") >= F.lit(start_dt.isoformat()))
-        df = df.filter(F.col("event_ts") < F.lit(cutoff_dt.isoformat()))
+            start_dt = cutoff_dt - timedelta(
+                hours=args.lookback_hours
+            )
+
+            # Generate required date/hour partitions
+            partition_time = start_dt.replace(
+                minute=0, second=0, microsecond=0
+            )
+
+            partition_filter = F.lit(False)
+
+            while partition_time < cutoff_dt:
+                partition_filter = partition_filter | (
+                    (F.col("dt") == F.lit(
+                        partition_time.strftime("%Y-%m-%d")
+                    ).cast("date")) &
+                    (F.col("hr") == partition_time.hour)
+                )
+
+                partition_time += timedelta(hours=1)
+
+            # Partition pruning
+            raw_df = raw_df.filter(partition_filter)
+
+        df = raw_df.withColumn(
+            "event_ts", F.to_timestamp("event_time")
+        ).filter(
+            F.col("event_id").isNotNull() &
+            F.col("event_ts").isNotNull()
+        )
+
+        if not args.full_recompute:
+            df = df.filter(
+                F.col("event_ts") >= F.lit(start_dt)
+            )
+
+        df = df.filter(
+            F.col("event_ts") < F.lit(cutoff_dt)
+        )
+
+        # Display Spark execution plan
+        df.explain(True)
+
 
         records_read = df.count()
         deduped = df.dropDuplicates(["event_id"])

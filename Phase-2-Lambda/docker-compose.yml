@@ -5,7 +5,7 @@ x-spark: &spark
   volumes:
     - ./jobs:/opt/jobs:ro
     - ./data/checkpoints:/opt/checkpoints
-
+    - ./data/distributed_raw:/opt/raw_data:ro
 services:
   # ---------- MESSAGE TIER: Apache Kafka in KRaft mode (no ZooKeeper) ----------
   kafka:
@@ -82,7 +82,9 @@ services:
 
   # ---------- HISTORICAL BASELINE SEEDER ----------
   historical-seeder:
-    build: ./producer
+    build:
+      context: .
+      dockerfile: producer/Dockerfile
     depends_on:
       postgres:
         condition: service_healthy
@@ -93,8 +95,9 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-data_engineer}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-change-me-strong-password}
       POSTGRES_DB: ${POSTGRES_DB:-jaipur_aqi_lambda}
+      HISTORICAL_PARQUET: /app/historical_partitioned
     volumes:
-      - ./data/historical:/app/historical:ro
+      - ./data/historical_partitioned:/app/historical_partitioned:ro
       - ./scripts:/app/scripts:ro
     command: ["python", "/app/scripts/seed_historical.py"]
 
@@ -136,6 +139,8 @@ services:
       WINDOW_MINUTES: ${WINDOW_MINUTES:-5}
     command: >
       /opt/spark/bin/spark-submit --master spark://spark-master:7077
+      --conf spark.cores.max=1
+      --conf spark.executor.cores=1
       --conf spark.jars.ivy=/tmp/.ivy
       --packages org.apache.spark:spark-sql-kafka-0-10_2.12:3.5.1
       /opt/jobs/stream_job.py
@@ -163,6 +168,8 @@ services:
       POSTGRES_DB: ${POSTGRES_DB:-jaipur_aqi_lambda}
       BATCH_LOOKBACK_HOURS: ${BATCH_LOOKBACK_HOURS:-3}
       WINDOW_MINUTES: ${WINDOW_MINUTES:-5}
+      RAW_PARQUET_PATH: /opt/raw_data
+      BATCH_INTERVAL_SECONDS: ${BATCH_INTERVAL_SECONDS:-3600}
     command:
       - /bin/bash
       - -c
@@ -170,14 +177,16 @@ services:
         while true; do
         sleep $${BATCH_INTERVAL_SECONDS:-3600};
         /opt/spark/bin/spark-submit --master spark://spark-master:7077
-        --conf spark.jars.ivy=/tmp/.ivy
-        --packages org.apache.hadoop:hadoop-aws:3.3.4
+        --conf spark.cores.max=1
+        --conf spark.executor.cores=1
         /opt/jobs/batch_job.py || true;
         done
 
   # ---------- SPLIT-WRITE PRODUCER / INGESTOR ----------
   producer:
-    build: ./producer
+    build:
+      context: .
+      dockerfile: producer/Dockerfile
     depends_on:
       kafka-init:
         condition: service_completed_successfully
@@ -193,7 +202,7 @@ services:
       ENABLE_OPEN_METEO: ${ENABLE_OPEN_METEO:-true}
       ENABLE_OPENAQ: ${ENABLE_OPENAQ:-true}
       OPENAQ_API_KEY: ${OPENAQ_API_KEY:-}
-      WRITE_TO_S3: ${WRITE_TO_S3:-true}
+      WRITE_TO_S3: "false"
       S3_BUCKET: ${S3_BUCKET:-aqi-jaipur-raw}
       S3_PREFIX: ${S3_PREFIX:-raw}
       S3_ENDPOINT_URL: ${S3_ENDPOINT_URL:-}
@@ -201,6 +210,8 @@ services:
       AWS_ACCESS_KEY_ID: ${AWS_ACCESS_KEY_ID:-}
       AWS_SECRET_ACCESS_KEY: ${AWS_SECRET_ACCESS_KEY:-}
       AWS_SESSION_TOKEN: ${AWS_SESSION_TOKEN:-}
+    volumes:
+      - ./data/distributed_raw:/tmp/s3_spool
 
   # ---------- VISUALIZATION TIER: Apache Superset 4.0.2 ----------
   superset:
