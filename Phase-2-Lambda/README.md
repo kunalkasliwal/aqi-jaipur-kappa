@@ -1,12 +1,5 @@
 # Real-Time Air Quality Monitoring of Jaipur — Lambda Architecture
 
-**Course:** Data Engineering — Lambda vs. Kappa Architecture  
-**Architecture Option:** Option A — Lambda Architecture (Dual Path + Single Unified Serving View)  
-**Phase:** Phase 2  
-**Deployment:** Localhost
-
----
-
 ## Team
 
 | Name | Roll No. | Responsibility |
